@@ -1,0 +1,21 @@
+services:
+  server:
+    build: .
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - notes:/data
+    ports:
+      - "127.0.0.1:${NOTE_PORT:-8765}:8765"
+    stop_grace_period: 30s
+    logging:
+      options:
+        max-size: 5m
+        max-file: "3"
+
+volumes:
+  notes:

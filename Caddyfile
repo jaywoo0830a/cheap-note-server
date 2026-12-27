@@ -1,0 +1,6 @@
+{$NOTE_DOMAIN} {
+	request_body {
+		max_size 134217728
+	}
+	reverse_proxy server:8765
+}

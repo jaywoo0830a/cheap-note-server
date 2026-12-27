@@ -79,3 +79,27 @@ class ServerTest(unittest.TestCase):
     def test_unsafe_names(self):
         for name in ("attachments/../secret", "/etc/file", "attachments/C:/file", "notes/foo/note.db"):
             self.assertFalse(valid_archive(archive(name)))
+
+    def test_snapshot(self):
+        from server import backup, restore
+        token = self.login()
+        self.request("POST", "notes?title=Snapshot", 200, archive(), token)
+        snapshot = io.BytesIO()
+        backup(self.db, snapshot)
+        restored = self.db.with_name("restored.db")
+        restore(restored, io.BytesIO(snapshot.getvalue()))
+        with self.assertRaises(FileExistsError):
+            restore(restored, io.BytesIO(snapshot.getvalue()))
+        self.db = restored
+        self.start()
+        self.assertEqual(self.request("GET", "notes", 200, token=self.login())[0]["title"], "Snapshot")
+
+    def test_health(self):
+        connection = http.client.HTTPConnection(*self.server.server_address, timeout=10)
+        try:
+            connection.request("GET", "/healthz")
+            response = connection.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(json.loads(response.read()), {"status": "ok"})
+        finally:
+            connection.close()

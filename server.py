@@ -9,6 +9,9 @@ import os
 import re
 import secrets
 import sqlite3
+import shutil
+import sys
+import tempfile
 import threading
 import time
 import zipfile
@@ -30,9 +33,37 @@ def initialize(path, username, password):
         raise ValueError("Provide a username and at least 12 password characters")
     salt = secrets.token_bytes(16)
     with closing(sqlite3.connect(path)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
         db.execute("CREATE TABLE owner(name TEXT, salt BLOB, digest BLOB)")
         db.execute("CREATE TABLE notes(id TEXT PRIMARY KEY, title TEXT, rev INTEGER, data BLOB)")
         db.execute("INSERT INTO owner VALUES (?,?,?)", (username.strip(), salt, derive(password, salt)))
+
+
+def backup(path, output):
+    """Stream a consistent snapshot, including changes committed to SQLite's WAL."""
+    if not os.path.isfile(path):
+        raise ValueError("No library to back up")
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(path) or ".") as tmp:
+        snapshot = os.path.join(tmp, "backup.db")
+        with closing(sqlite3.connect(path)) as db, closing(sqlite3.connect(snapshot)) as target:
+            db.backup(target)
+        with open(snapshot, "rb") as stream:
+            shutil.copyfileobj(stream, output)
+
+
+def restore(path, source):
+    """Publish a verified backup only into an empty destination."""
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(path) or ".") as tmp:
+        snapshot = os.path.join(tmp, "restore.db")
+        with open(snapshot, "xb") as stream:
+            shutil.copyfileobj(source, stream)
+        with closing(sqlite3.connect(snapshot)) as db:
+            if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
+                raise ValueError("Invalid SQLite backup")
+            if len(db.execute("SELECT name,salt,digest FROM owner").fetchall()) != 1:
+                raise ValueError("Invalid owner")
+            db.execute("SELECT id,title,rev,data FROM notes LIMIT 0")
+        os.link(snapshot, path)
 
 
 class Library(ThreadingHTTPServer):
@@ -118,17 +149,24 @@ class Handler(BaseHTTPRequestHandler):
     def dispatch(self):
         try:
             route = urlsplit(self.path)
+            if route.path == "/healthz" and self.command == "GET":
+                with closing(sqlite3.connect(self.server.path, timeout=2)) as db:
+                    if not db.execute("SELECT 1 FROM owner").fetchone():
+                        return self.reply(503)
+                    db.execute("SELECT id FROM notes LIMIT 1")
+                return self.reply(200, {"status": "ok"})
             if route.path == "/v1/login" and self.command == "POST":
                 return self.login()
             token = self.headers.get("Authorization", "")
             if not token.startswith("Bearer "):
                 return self.reply(401)
+            logout = self.command == "POST" and route.path == "/v1/logout"
             with self.server.lock:
-                if self.server.sessions.get(token[7:], 0) <= time.monotonic():
-                    return self.reply(401)
-                logout = self.command == "POST" and route.path == "/v1/logout"
-                if logout:
+                valid = self.server.sessions.get(token[7:], 0) > time.monotonic()
+                if valid and logout:
                     del self.server.sessions[token[7:]]
+            if not valid:
+                return self.reply(401)
             if logout:
                 return self.reply(200)
             if not self.server.transfers.acquire(False):
@@ -138,6 +176,9 @@ class Handler(BaseHTTPRequestHandler):
                     self.notes(db, route)
             finally:
                 self.server.transfers.release()
+        except (ConnectionError, TimeoutError):
+            # A client can leave during a transfer.
+            self.close_connection = True
         except (ValueError, OverflowError):
             self.reply(400)
         except sqlite3.Error:
@@ -162,6 +203,8 @@ class Handler(BaseHTTPRequestHandler):
             if not title or len(title) > 256 or not title.isprintable():
                 raise ValueError
         if method in ("POST", "PUT"):
+            if int(self.headers.get("Content-Length", "0")) > MAX:
+                return self.reply(413)
             data = self.body(MAX)
             if not valid_archive(data):
                 return self.reply(422)
@@ -188,19 +231,34 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser()
-    parser.add_argument("--db", default="library.sqlite3")
-    parser.add_argument("--init", metavar="USERNAME")
+    parser.add_argument("--db", default=os.getenv("CHEAP_NOTE_DB", "library.sqlite3"))
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--init", metavar="USERNAME")
+    action.add_argument("--backup", action="store_true", help="Write a snapshot to standard output")
+    action.add_argument("--restore", action="store_true", help="Read a snapshot into an empty library")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--bind", default=os.getenv("CHEAP_NOTE_BIND", "127.0.0.1"))
     args = parser.parse_args()
-    if args.init:
+    if args.backup:
+        if sys.stdout.isatty():
+            parser.error("Redirect stdout to a backup file")
+        backup(args.db, sys.stdout.buffer)
+    elif args.restore:
+        if os.path.exists(args.db):
+            parser.error("Restore requires an empty destination")
+        restore(args.db, sys.stdin.buffer)
+    elif args.init is not None:
         if os.path.exists(args.db):
             parser.error("Database exists. Choose another --db to create a new library.")
         password = getpass.getpass("Password (12+ characters): ")
         if password != getpass.getpass("Repeat password: "):
             parser.error("Passwords differ")
-        initialize(args.db, args.init, password)
+        try:
+            initialize(args.db, args.init, password)
+        except ValueError as error:
+            parser.error(str(error))
     elif os.path.isfile(args.db):
-        print("Cheap Note listening on 127.0.0.1:%d" % args.port)
-        Library(("127.0.0.1", args.port), args.db).serve_forever()
+        print(f"Cheap Note listening on {args.bind}:{args.port}")
+        Library((args.bind, args.port), args.db).serve_forever()
     else:
         parser.error("Run with --init USERNAME first")

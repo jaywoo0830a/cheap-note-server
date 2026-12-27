@@ -1,0 +1,11 @@
+# Attach only to a trusted network shared with an existing reverse proxy.
+services:
+  server:
+    networks:
+      proxy:
+        aliases:
+          - cheap-note-api
+networks:
+  proxy:
+    external: true
+    name: ${PROXY_NETWORK:?Set PROXY_NETWORK to the existing reverse proxy network}
